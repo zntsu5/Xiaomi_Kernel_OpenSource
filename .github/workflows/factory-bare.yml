@@ -54,6 +54,18 @@ jobs:
           make O=out ARCH=${ARCH} ${DEFCONFIG}
           grep -E '^CONFIG_(MTK_PLATFORM|ARCH_MTK_PROJECT|LOCALVERSION|LOG_BUF_SHIFT)' out/.config || true
 
+      - name: Neutralise the tree's -Werror build flags
+        run: |
+          set -euo pipefail
+          # The Android S drop marks whole directories -Werror (sound/soc/codecs)
+          # and turns several diagnostics into errors in the top Makefile. clang
+          # r614150 warns where clang r383902 did not, so the build stops on
+          # warnings. This touches Makefiles only, never kernel source.
+          grep -rl --include=Makefile -- '-Werror' . | sort > /tmp/werror_files.txt
+          cat /tmp/werror_files.txt
+          xargs -r sed -i 's/-Werror/-Wno-error/g' < /tmp/werror_files.txt
+          grep -rn --include=Makefile -- '-Wno-error' . | head -20
+
       - name: Compile kernel
         run: |
           set -o pipefail
