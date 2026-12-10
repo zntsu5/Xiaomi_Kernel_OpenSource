@@ -64,7 +64,9 @@ jobs:
           grep -rl --include=Makefile -- '-Werror' . | sort > /tmp/werror_files.txt
           cat /tmp/werror_files.txt
           xargs -r sed -i 's/-Werror/-Wno-error/g' < /tmp/werror_files.txt
-          grep -rn --include=Makefile -- '-Wno-error' . | head -20
+          grep -rn --include=Makefile -- '-Wno-error' . > /tmp/werror_after.txt || true
+          head -20 /tmp/werror_after.txt
+          echo "files changed: $(wc -l < /tmp/werror_files.txt)"
 
       - name: Compile kernel
         run: |
