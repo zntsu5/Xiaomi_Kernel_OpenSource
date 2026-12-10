@@ -1,0 +1,118 @@
+name: factory-bare
+
+# Pure factory kernel: MiCode Xiaomi_Kernel_OpenSource branch earth-s-oss at
+# 42825e29 (Redmi 12C / POCO C55, Android S drop, Linux 4.19.191).
+# No kernel patches, no config edits. The only build-system line added is the
+# dtb-y entry for mt6768.dtb: the Android S defconfig has no
+# CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE, so nothing builds a dtb for this
+# device otherwise, and the boot image needs Image.gz + base dtb concatenated.
+
+on:
+  workflow_dispatch:
+
+env:
+  ARCH: arm64
+  DEFCONFIG: earth_defconfig
+  CLANG_URL: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/28337064939c0b4bb5804cddf35fb03d860edcf6/clang-r614150.tar.gz
+  CLANG_DIR: /home/runner/toolchain/clang
+  AK3_REPO: https://github.com/JeanneDarc-star/AnyKernel3.git
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check out the factory tree
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev cpio lz4 zip \
+            python3 gcc-aarch64-linux-gnu gcc-arm-linux-gnueabihf
+
+      - name: Fetch clang r614150
+        run: |
+          mkdir -p "$CLANG_DIR"
+          curl -fL --retry 5 --retry-delay 5 -o /tmp/clang.tar.gz "$CLANG_URL"
+          tar -xzf /tmp/clang.tar.gz -C "$CLANG_DIR"
+          echo "$CLANG_DIR/bin" >> $GITHUB_PATH
+
+      - name: Prove the tree is untouched
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          git log -1 --format='%H %ci %s'
+          git status --porcelain
+          head -5 Makefile
+
+      - name: Configure with the factory defconfig
+        run: |
+          set -euo pipefail
+          make O=out ARCH=${ARCH} ${DEFCONFIG}
+          grep -E '^CONFIG_(MTK_PLATFORM|ARCH_MTK_PROJECT|LOCALVERSION|LOG_BUF_SHIFT)' out/.config || true
+
+      - name: Compile kernel
+        run: |
+          set -o pipefail
+          export KBUILD_BUILD_USER=github-actions
+          export KBUILD_BUILD_HOST=github
+          clang --version | head -n1
+          make -j"$(nproc --all)" O=out LLVM=1 ARCH=${ARCH} \
+            LD=ld.lld AR=llvm-ar AS=llvm-as NM=llvm-nm \
+            OBJDUMP=llvm-objdump STRIP=llvm-strip \
+            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabihf- \
+            V=0 2>&1 | tee out/build.log
+
+      - name: Build the base device tree and assemble Image.gz-dtb
+        run: |
+          set -o pipefail
+          DTSDIR=arch/${ARCH}/boot/dts/mediatek
+          grep -q 'dtb-y += mt6768.dtb' "$DTSDIR/Makefile" || printf 'dtb-y += mt6768.dtb\n' >> "$DTSDIR/Makefile"
+          make -j"$(nproc --all)" O=out LLVM=1 ARCH=${ARCH} \
+            LD=ld.lld AR=llvm-ar AS=llvm-as NM=llvm-nm \
+            OBJDUMP=llvm-objdump STRIP=llvm-strip \
+            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabihf- \
+            V=0 dtbs 2>&1 | tee -a out/build.log
+          ls -l out/${DTSDIR}/mt6768.dtb
+          cat out/arch/${ARCH}/boot/Image.gz out/${DTSDIR}/mt6768.dtb > out/arch/${ARCH}/boot/Image.gz-dtb
+          ls -l out/arch/${ARCH}/boot/Image out/arch/${ARCH}/boot/Image.gz out/arch/${ARCH}/boot/Image.gz-dtb
+          strings -a out/arch/${ARCH}/boot/Image | grep -m1 'Linux version'
+
+      - name: Package with AnyKernel3
+        run: |
+          set -euo pipefail
+          ZIPN="earth-factory-bare-$(date +%Y%m%d)-${GITHUB_SHA:0:7}"
+          echo "ZIPN=$ZIPN" >> $GITHUB_ENV
+          git clone --depth=1 "$AK3_REPO" ~/anykernel
+          BOOT="$GITHUB_WORKSPACE/out/arch/${ARCH}/boot"
+          cp "$BOOT/Image.gz-dtb" ~/anykernel/
+          cd ~/anykernel
+          zip -r9 "${ZIPN}.zip" * -x .git README.md '*placeholder'
+          mkdir -p "$GITHUB_WORKSPACE/out/target"
+          sha256sum "${ZIPN}.zip" | tee "$GITHUB_WORKSPACE/out/target/${ZIPN}.zip.sha256"
+          stat -c '%s bytes' "${ZIPN}.zip"
+          mv "${ZIPN}.zip" "$GITHUB_WORKSPACE/out/target/"
+
+      - name: Upload zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ZIPN }}
+          path: |
+            out/target/${{ env.ZIPN }}.zip
+            out/target/${{ env.ZIPN }}.zip.sha256
+          if-no-files-found: error
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: out/build.log
+          if-no-files-found: ignore
